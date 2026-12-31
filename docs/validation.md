@@ -12,6 +12,8 @@ The tests cover:
 - Surface-error recovery decisions and zero-sized windows.
 - Display identity across reorder, unplug, and replacement.
 - Frame pacing and exclusion of paused time.
+- GPU validation errors and device loss mark the device for a rebuild and do not panic.
+- macOS menu tags and the preference that each menu setting saves.
 - FPS parsing, preference migration, invalid values, and atomic file replacement.
 - Independent pause reasons.
 - Custom palette serialization and preservation through GPU resize.
@@ -54,7 +56,8 @@ DRIFTPAPER_NATIVE_TESTS=1 cargo test --locked -p flux-desktop --test native_wall
 This creates temporary native windows and exercises the production window policy on
 the main thread. On macOS it checks the activation policy after the event loop starts,
 desktop level relative to icons, mouse passthrough flags, focus, Hide, Spaces, native
-minimize actions, repeated setup, and preservation of preview window behavior. On
+minimize actions, repeated setup, and preservation of preview window behavior. It also
+destroys six wallpaper windows, as display removal does. On
 Windows it checks Explorer parenting, click-through/taskbar styles, native minimize
 commands, repeated setup, and preview isolation. It skips unless explicitly enabled
 because headless CI cannot reliably provide WindowServer or an Explorer desktop.
@@ -66,6 +69,8 @@ cross-target compilation. A live Windows desktop is still required for the check
 - macOS: right-click, control-click, and two-finger click on empty desktop should
   open Finder's desktop menu; left-click and drag desktop icons should work.
   Preview windows and the menu bar must remain interactive.
+  Finder supplies this menu. If `defaults read com.apple.finder CreateDesktop` prints
+  `0` or `FALSE`, Finder has no desktop window and no wallpaper app can show the menu.
 - macOS: Show Desktop, Mission Control, switch Spaces, Hide/Hide Others, and minimize
   ordinary apps. The wallpaper must remain in place and must not appear in the Dock
   or Cmd-Tab. `--windowed` previews must remain focusable and minimizable.
@@ -81,6 +86,16 @@ cross-target compilation. A live Windows desktop is still required for the check
 - Change every menu setting, including custom image palettes and FPS; resize or
   reconnect a monitor, quit, and relaunch. Cancel an image picker without changing
   the active theme. Preview should start with the saved appearance.
+
+## Fault injection results
+
+On 2026-12-31, a temporary build on an Apple M3 Pro added and removed a second display
+entry four times and then destroyed the GPU device. The new code continued and rebuilt
+the device after 2 seconds. Version 1.3.7 stopped at the first removal: the main thread
+used 83% CPU and drew no more frames. Physical hotplug and sleep were not tested.
+
+With the wallpaper fully covered, the process used 0.00 s of CPU time in 8 seconds.
+Before the change it used about 1.4 s in the same period.
 
 ## Measuring performance
 
