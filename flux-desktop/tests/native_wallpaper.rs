@@ -32,9 +32,23 @@ fn main() {
     };
     wallpaper::setup_wallpaper_window(&window, &display).unwrap();
     wallpaper::show_wallpaper_window(&window);
+    let mut removed_windows = 0;
     event_loop
         .run(move |event, target| {
             if matches!(event, winit::event::Event::AboutToWait) {
+                // Destroy windows as display removal does. AppKit deallocates each one
+                // when the run loop drains its autorelease pool, so return to it.
+                if removed_windows < 6 {
+                    let removed = wallpaper::window_builder(true).build(target).unwrap();
+                    for _ in 0..=removed_windows % 2 {
+                        wallpaper::setup_wallpaper_window(&removed, &display).unwrap();
+                        wallpaper::show_wallpaper_window(&removed);
+                    }
+                    drop(removed);
+                    removed_windows += 1;
+                    target.set_control_flow(winit::event_loop::ControlFlow::Poll);
+                    return;
+                }
                 check_native_window(&window);
                 check_preview_window(&preview);
                 // Reapplying policy after monitor changes must remain safe.

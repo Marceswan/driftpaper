@@ -48,6 +48,97 @@ pub(crate) fn configure_event_loop<T>(
     }
 }
 
+/// Focus and minimize policy for wallpaper windows.
+///
+/// Never change the class of a live window with `object_setClass`. AppKit registers
+/// key-value observers when it creates an NSWindow, and removes them in `dealloc` by
+/// looking them up through the class of the window. A changed class makes that lookup
+/// throw, which aborts the process each time a display goes away.
+/// Instead, override the methods on winit's window class and act only on tagged windows.
+#[cfg(target_os = "macos")]
+mod macos_policy {
+    use cocoa::base::{id, NO, YES};
+    use objc::{
+        class, msg_send,
+        runtime::{class_getInstanceMethod, Class, Imp, Method, Object, Sel, BOOL},
+        sel, sel_impl,
+    };
+    use std::{
+        ffi::{c_char, c_void},
+        sync::Once,
+    };
+
+    // objc 0.2 does not export these Objective-C runtime functions.
+    extern "C" {
+        fn method_getTypeEncoding(method: *const Method) -> *const c_char;
+        fn class_replaceMethod(
+            class: *const Class,
+            name: Sel,
+            imp: Imp,
+            types: *const c_char,
+        ) -> Option<Imp>;
+        fn objc_setAssociatedObject(object: id, key: *const c_void, value: id, policy: usize);
+        fn objc_getAssociatedObject(object: *const Object, key: *const c_void) -> id;
+    }
+    const ASSOCIATION_RETAIN_NONATOMIC: usize = 1;
+
+    // Only the address is used, as the association key.
+    static TAG: u8 = 0;
+
+    fn is_wallpaper(window: &Object) -> bool {
+        unsafe { !objc_getAssociatedObject(window, (&raw const TAG).cast()).is_null() }
+    }
+    // winit returns YES from both focus methods, so previews keep that behavior.
+    extern "C" fn can_focus(window: &Object, _: Sel) -> BOOL {
+        if is_wallpaper(window) {
+            NO
+        } else {
+            YES
+        }
+    }
+    extern "C" fn miniaturize(window: &Object, _: Sel, sender: id) {
+        if !is_wallpaper(window) {
+            unsafe { msg_send![super(window, class!(NSWindow)), miniaturize: sender] }
+        }
+    }
+    extern "C" fn perform_miniaturize(window: &Object, _: Sel, sender: id) {
+        if !is_wallpaper(window) {
+            unsafe { msg_send![super(window, class!(NSWindow)), performMiniaturize: sender] }
+        }
+    }
+
+    /// `window` must be a live window created by winit, on the main thread.
+    pub(super) unsafe fn apply(window: id) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            // `-class` skips a KVO subclass, unlike `object_getClass`.
+            let class: *const Class = msg_send![window, class];
+            let focus: extern "C" fn(&Object, Sel) -> BOOL = can_focus;
+            let minimize: extern "C" fn(&Object, Sel, id) = miniaturize;
+            let perform_minimize: extern "C" fn(&Object, Sel, id) = perform_miniaturize;
+            for (selector, imp) in [
+                (sel!(canBecomeKeyWindow), std::mem::transmute(focus)),
+                (sel!(canBecomeMainWindow), std::mem::transmute(focus)),
+                (sel!(miniaturize:), std::mem::transmute(minimize)),
+                (
+                    sel!(performMiniaturize:),
+                    std::mem::transmute(perform_minimize),
+                ),
+            ] {
+                let method: *const Method = class_getInstanceMethod(class, selector);
+                class_replaceMethod(class, selector, imp, method_getTypeEncoding(method));
+            }
+        });
+        let tag: id = msg_send![class!(NSNumber), numberWithBool: YES];
+        objc_setAssociatedObject(
+            window,
+            (&raw const TAG).cast(),
+            tag,
+            ASSOCIATION_RETAIN_NONATOMIC,
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn setup_wallpaper_window(window: &Window, display: &DisplayInfo) -> Result<()> {
     use cocoa::{
@@ -55,48 +146,14 @@ pub(crate) fn setup_wallpaper_window(window: &Window, display: &DisplayInfo) -> 
         base::{id, NO, YES},
         foundation::{NSPoint, NSRect, NSSize},
     };
-    use objc::{
-        declare::ClassDecl,
-        msg_send,
-        runtime::{Class, Object, Sel, BOOL},
-        sel, sel_impl,
-    };
+    use objc::{msg_send, runtime::BOOL, sel, sel_impl};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    extern "C" fn cannot_focus(_: &Object, _: Sel) -> BOOL {
-        NO
-    }
-    extern "C" fn ignore_window_action(_: &Object, _: Sel, _: id) {}
     let handle = window.window_handle()?;
     if let RawWindowHandle::AppKit(handle) = handle.as_raw() {
         unsafe {
             let view = handle.ns_view.as_ptr() as id;
             let native: id = msg_send![view, window];
-            // Only wallpaper windows get this subclass. Do not swizzle WinitView,
-            // which would also change event routing for previews and file dialogs.
-            let wallpaper_class = Class::get("DriftDesktopWindow").unwrap_or_else(|| {
-                let superclass: &Class = (&*native).class();
-                let mut class = ClassDecl::new("DriftDesktopWindow", superclass).unwrap();
-                class.add_method(
-                    sel!(canBecomeKeyWindow),
-                    cannot_focus as extern "C" fn(&Object, Sel) -> BOOL,
-                );
-                class.add_method(
-                    sel!(canBecomeMainWindow),
-                    cannot_focus as extern "C" fn(&Object, Sel) -> BOOL,
-                );
-                for selector in [sel!(miniaturize:), sel!(performMiniaturize:)] {
-                    class.add_method(
-                        selector,
-                        ignore_window_action as extern "C" fn(&Object, Sel, id),
-                    );
-                }
-                class.register()
-            });
-            // objc 0.2 does not expose this Objective-C runtime entry point.
-            extern "C" {
-                fn object_setClass(object: *mut Object, class: *const Class) -> *const Class;
-            }
-            object_setClass(native, wallpaper_class);
+            macos_policy::apply(native);
             let _: () = msg_send![native, setStyleMask: 0u64];
             let _: () = msg_send![native, setHasShadow: NO];
             let _: () = msg_send![native, setHidesOnDeactivate: NO];
