@@ -38,7 +38,7 @@ Additional options:
 - Menu bar / system tray controls; wallpaper stays out of the Dock, taskbar, and app switcher
 - Multi-display support - one window per display, with live monitor connect/disconnect handling
 - Shared GPU devices and pipelines across compatible displays
-- Rendering pauses during display sleep and locked/inactive sessions
+- Rendering pauses during display sleep, in locked/inactive sessions, and (macOS) while the wallpaper is fully covered
 - Settings persist across sessions
 
 ## Installation
@@ -127,6 +127,10 @@ leaving desktop interaction to Finder on macOS and Explorer on Windows. Quit usi
 bar or system tray. On macOS the wallpaper stays stationary across Spaces and Mission Control
 and remains visible during Hide/Hide Others. On Windows it attaches to Explorer's desktop;
 if that host is unavailable, DriftPaper retries instead of opening a floating window.
+
+If a right-click on the macOS desktop shows no menu, Finder's desktop is probably off.
+Turn it on with `defaults write com.apple.finder CreateDesktop -bool true && killall Finder`.
+This also shows desktop icons.
 
 By default, DriftPaper runs as a wallpaper. Use `--windowed` to run in a normal window for testing or preview.
 
