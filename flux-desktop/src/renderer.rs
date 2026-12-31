@@ -16,6 +16,36 @@ struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     resources: Arc<SharedResources>,
+    // Set from wgpu callbacks. A failed device is discarded, never reused.
+    failed: Arc<AtomicBool>,
+}
+impl Gpu {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+}
+
+/// wgpu panics on uncaptured errors by default, and release builds abort on panic.
+/// Record the failure instead, so that the event loop can rebuild the device.
+fn watch_device(device: &wgpu::Device) -> Arc<AtomicBool> {
+    let failed = Arc::new(AtomicBool::new(false));
+    let flag = failed.clone();
+    device.on_uncaptured_error(Arc::new(move |error| {
+        // One failure can cause an error for each later call. Log only the first.
+        if !flag.swap(true, Ordering::SeqCst) {
+            log::error!("GPU error, the device will be rebuilt: {error}");
+            power::wake();
+        }
+    }));
+    let flag = failed.clone();
+    // wgpu reports a lost device only here, not as an uncaptured error.
+    device.set_device_lost_callback(move |reason, message| {
+        if !flag.swap(true, Ordering::SeqCst) {
+            log::warn!("GPU device lost ({reason:?}): {message}");
+            power::wake();
+        }
+    });
+    failed
 }
 
 struct DisplayRenderer {
@@ -35,14 +65,14 @@ enum SurfaceAction {
     Skip,
     Reconfigure,
     Recreate,
-    Exit,
+    Fail,
 }
 fn surface_action(error: &wgpu::SurfaceError) -> SurfaceAction {
     match error {
         wgpu::SurfaceError::Timeout => SurfaceAction::Skip,
         wgpu::SurfaceError::Outdated => SurfaceAction::Reconfigure,
         wgpu::SurfaceError::Lost => SurfaceAction::Recreate,
-        wgpu::SurfaceError::OutOfMemory => SurfaceAction::Exit,
+        wgpu::SurfaceError::OutOfMemory => SurfaceAction::Fail,
         wgpu::SurfaceError::Other => SurfaceAction::Recreate,
     }
 }
@@ -51,6 +81,11 @@ fn valid_size(size: PhysicalSize<u32>) -> bool {
 }
 
 impl DisplayRenderer {
+    /// A covered or zero-sized window has no visible pixels to draw.
+    fn drawable(&self) -> bool {
+        valid_size(self.size) && !self.occluded
+    }
+
     fn resize(&mut self, size: PhysicalSize<u32>) {
         let previous = self.size;
         self.size = size;
@@ -76,7 +111,7 @@ impl DisplayRenderer {
     }
 
     fn render(&mut self, instance: &wgpu::Instance, timestamp: f64) -> Result<()> {
-        if !valid_size(self.size) {
+        if !self.drawable() {
             return Ok(());
         }
         let frame = match self.surface.get_current_texture() {
@@ -88,10 +123,17 @@ impl DisplayRenderer {
                         self.surface.configure(&self.gpu.device, &self.config)
                     }
                     SurfaceAction::Recreate => {
+                        // Deliver a pending device-lost callback. A lost device cannot
+                        // configure the surface, and wgpu panics when a frame is
+                        // requested from an unconfigured surface.
+                        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                        if self.gpu.failed() {
+                            return Ok(());
+                        }
                         self.surface = instance.create_surface(self.window.clone())?;
                         self.surface.configure(&self.gpu.device, &self.config);
                     }
-                    SurfaceAction::Exit => return Err(error.into()),
+                    SurfaceAction::Fail => return Err(error.into()),
                 }
                 return Ok(());
             }
@@ -209,12 +251,14 @@ async fn create_renderer(
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             })
             .await?;
+        let failed = watch_device(&device);
         let resources = Arc::new(SharedResources::new(&device));
         let gpu = Arc::new(Gpu {
             adapter,
             device,
             queue,
             resources,
+            failed,
         });
         log::info!("Created shared GPU: {}", gpu.adapter.get_info().name);
         gpus.push(gpu.clone());
@@ -274,6 +318,7 @@ fn reconcile(
     renderers: &mut Vec<DisplayRenderer>,
     gpus: &mut Vec<Arc<Gpu>>,
     settings: &Arc<Settings>,
+    reattach: bool,
 ) {
     let displays = get_all_displays();
     let current: Vec<_> = renderers.iter().map(|r| r.display.clone()).collect();
@@ -288,7 +333,9 @@ fn reconcile(
             .position(|renderer| renderer.display.id == display.id)
         {
             let renderer = &mut renderers[index];
-            if renderer.display != display {
+            // The OS can move windows while displays come and go, even if the final
+            // layout is unchanged. Apply the layout again after each notification.
+            if reattach || renderer.display != display {
                 if let Err(err) = setup_wallpaper_window(&renderer.window, &display) {
                     log::warn!("Cannot update wallpaper attachment: {err}");
                     // Drop a partially attached window; the next reconciliation retries.
@@ -296,8 +343,11 @@ fn reconcile(
                     continue;
                 }
                 wallpaper::show_wallpaper_window(&renderer.window);
-                renderer.display = display;
-                renderer.resize(renderer.window.inner_size());
+                let size = renderer.window.inner_size();
+                if renderer.display != display || renderer.size != size {
+                    renderer.display = display;
+                    renderer.resize(size);
+                }
             }
         } else {
             match pollster::block_on(create_renderer(
@@ -306,6 +356,11 @@ fn reconcile(
                 Ok(renderer) => renderers.push(renderer),
                 Err(err) => log::error!("Cannot initialize display: {err}"),
             }
+        }
+    }
+    for renderer in renderers.iter_mut() {
+        if let Some(occluded) = wallpaper::wallpaper_window_is_occluded(&renderer.window) {
+            renderer.occluded = occluded;
         }
     }
     gpus.retain(|gpu| Arc::strong_count(gpu) > 1);
@@ -331,7 +386,14 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
     let mut gpus = Vec::new();
     let mut renderers = Vec::new();
     if wallpaper {
-        reconcile(&event_loop, &instance, &mut renderers, &mut gpus, &settings);
+        reconcile(
+            &event_loop,
+            &instance,
+            &mut renderers,
+            &mut gpus,
+            &settings,
+            false,
+        );
     } else {
         let display = DisplayInfo {
             id: "preview".into(),
@@ -353,7 +415,7 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
     }
     let mut clock = FrameClock::new(Instant::now());
     let mut suspended = false;
-    let mut reconcile_at = Instant::now() + Duration::from_secs(2);
+    let mut reconcile_at = Instant::now() + RECONCILE_INTERVAL;
     let (image_tx, image_rx) = std::sync::mpsc::channel();
     event_loop.run(move |event, target| {
         #[cfg(target_os = "windows")]
@@ -370,18 +432,32 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
             for renderer in &mut renderers { renderer.flux.sample_colors_from_image(&renderer.gpu.device, &renderer.gpu.queue, &image); }
         }
         let now = Instant::now();
-        let changed = SCREEN_CONFIG_CHANGED.swap(false, Ordering::SeqCst);
-        if wallpaper && (changed || now >= reconcile_at) {
-            reconcile(target, &instance, &mut renderers, &mut gpus, &settings);
-            reconcile_at = now + Duration::from_secs(2);
+        if gpus.iter().any(|gpu| gpu.failed()) {
+            if !wallpaper { log::error!("Preview stopped after a GPU error"); target.exit(); return; }
+            renderers.retain(|renderer| !renderer.gpu.failed());
+            gpus.retain(|gpu| !gpu.failed());
+            // Wait before the rebuild, so that a permanent fault cannot cause a busy loop.
+            reconcile_at = now + RECONCILE_INTERVAL;
+        }
+        // Displays disconnect and reconnect during sleep. Keep the change pending and
+        // apply only the final layout after wake.
+        if wallpaper && !suspended && !power::paused() {
+            let changed = SCREEN_CONFIG_CHANGED.swap(false, Ordering::SeqCst);
+            if changed || now >= reconcile_at {
+                reconcile(target, &instance, &mut renderers, &mut gpus, &settings, changed);
+                reconcile_at = now + RECONCILE_INTERVAL;
+            }
         }
         match event {
             Event::Suspended => suspended = true,
             Event::Resumed => { suspended = false; SCREEN_CONFIG_CHANGED.store(true, Ordering::SeqCst); }
             Event::WindowEvent { window_id, event } => {
                 if wallpaper && matches!(event, WindowEvent::Destroyed) {
+                    // This event also follows each window that we drop. Only a window
+                    // destroyed by the OS needs an immediate replacement.
+                    let count = renderers.len();
                     renderers.retain(|r| r.window.id() != window_id);
-                    SCREEN_CONFIG_CHANGED.store(true, Ordering::SeqCst);
+                    if renderers.len() != count { SCREEN_CONFIG_CHANGED.store(true, Ordering::SeqCst); }
                 } else if let Some(renderer) = renderers.iter_mut().find(|r| r.window.id() == window_id) {
                     match event {
                         WindowEvent::CloseRequested if !wallpaper => target.exit(),
@@ -398,9 +474,16 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
                                 }
                             });
                         }
-                        WindowEvent::RedrawRequested if !suspended && !power::paused() && (wallpaper || !renderer.occluded) => {
+                        WindowEvent::RedrawRequested if !suspended && !power::paused() => {
                             if let Err(err) = renderer.render(&instance, clock.timestamp_ms()) {
-                                log::error!("Rendering stopped: {err}"); target.exit();
+                                if wallpaper {
+                                    // One bad display must not stop the others. Reconciliation retries it.
+                                    log::error!("Rendering failed on display {}, will retry: {err}", renderer.display.id);
+                                    renderers.retain(|r| r.window.id() != window_id);
+                                    reconcile_at = now + RECONCILE_INTERVAL;
+                                } else {
+                                    log::error!("Rendering stopped: {err}"); target.exit();
+                                }
                             }
                         }
                         _ => (),
@@ -408,12 +491,10 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
                 }
             }
             Event::AboutToWait => {
-                let active = !suspended && !power::paused() && renderers.iter().any(|r| valid_size(r.size) && (wallpaper || !r.occluded));
+                let active = !suspended && !power::paused() && renderers.iter().any(DisplayRenderer::drawable);
                 let fps = CURRENT_FPS.load(Ordering::SeqCst).clamp(1, 240);
                 if clock.tick(now, fps, active) {
-                    for renderer in &renderers {
-                        if valid_size(renderer.size) && (wallpaper || !renderer.occluded) { renderer.window.request_redraw(); }
-                    }
+                    for renderer in renderers.iter().filter(|r| r.drawable()) { renderer.window.request_redraw(); }
                 }
                 // Low-frequency display reconciliation also retries failed initialization.
                 // Sleep/lock uses true Wait; native events wake the loop again.
@@ -427,6 +508,8 @@ pub(crate) fn run(event_loop: EventLoop<UserEvent>, args: Args) -> Result<()> {
     })?;
     Ok(())
 }
+
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 
 struct FrameClock {
     last: Instant,
@@ -511,8 +594,38 @@ mod tests {
         );
         assert_eq!(
             surface_action(&wgpu::SurfaceError::OutOfMemory),
-            SurfaceAction::Exit
+            SurfaceAction::Fail
         );
+    }
+    #[test]
+    fn gpu_errors_mark_the_device_failed_instead_of_panicking() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            assert!(
+                std::env::var_os("DRIFTPAPER_REQUIRE_GPU_TESTS").is_none(),
+                "GPU required"
+            );
+            return;
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let failed = watch_device(&device);
+        assert!(!failed.load(Ordering::SeqCst));
+        // Larger than any device limit, so validation always rejects it.
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::MAX - 3,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        assert!(failed.load(Ordering::SeqCst));
+
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let failed = watch_device(&device);
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::Poll);
+        assert!(failed.load(Ordering::SeqCst), "a lost device must be seen");
     }
     #[test]
     fn zero_sized_windows_suspend_rendering() {
