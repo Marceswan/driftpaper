@@ -209,6 +209,26 @@ pub(crate) fn show_wallpaper_window(window: &Window) {
     }
 }
 
+/// Read the occlusion state. AppKit sends an event only when the state changes, so a
+/// window that is covered from the start gets no event. `None` means not supported.
+pub(crate) fn wallpaper_window_is_occluded(_window: &Window) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use cocoa::base::id;
+        use objc::{msg_send, sel, sel_impl};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        const VISIBLE: usize = 1 << 1; // NSWindowOcclusionStateVisible
+        if let RawWindowHandle::AppKit(handle) = _window.window_handle().ok()?.as_raw() {
+            let state: usize = unsafe {
+                let native: id = msg_send![handle.ns_view.as_ptr() as id, window];
+                msg_send![native, occlusionState]
+            };
+            return Some(state & VISIBLE == 0);
+        }
+    }
+    None
+}
+
 // ==================== Windows Implementation ====================
 
 #[cfg(target_os = "windows")]
