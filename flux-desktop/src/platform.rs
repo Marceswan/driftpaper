@@ -241,405 +241,224 @@ pub(crate) fn setup_screen_change_observer() {
     log::warn!("Screen change observer is only supported on macOS");
 }
 
+/// A menu bar submenu that selects one value of a setting.
+#[cfg(target_os = "macos")]
+struct MenuSetting {
+    title: &'static str,
+    current: &'static AtomicU32,
+    save: fn(&mut UserPreferences, u32),
+    options: Vec<(String, u32)>,
+}
+
+#[cfg(target_os = "macos")]
+fn menu_settings() -> &'static [MenuSetting] {
+    fn setting(
+        title: &'static str,
+        current: &'static AtomicU32,
+        save: fn(&mut UserPreferences, u32),
+        labels: &[&str],
+    ) -> MenuSetting {
+        let options = labels.iter().map(|label| label.to_string()).zip(0..);
+        MenuSetting {
+            title,
+            current,
+            save,
+            options: options.collect(),
+        }
+    }
+    static SETTINGS: OnceLock<Vec<MenuSetting>> = OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        // Keep a custom rate from the command line or preferences selectable.
+        let mut rates = vec![15, 30, 60, CURRENT_FPS.load(Ordering::SeqCst)];
+        rates.sort();
+        rates.dedup();
+        vec![
+            setting(
+                "Animation",
+                &CURRENT_ANIMATION,
+                |prefs, value| prefs.animation = value,
+                &flux::settings::Animation::LABELS,
+            ),
+            setting(
+                "Animation Speed",
+                &CURRENT_ANIMATION_SPEED,
+                |prefs, value| prefs.animation_speed = value,
+                &SPEED_LABELS,
+            ),
+            MenuSetting {
+                title: "Color Scheme",
+                current: &CURRENT_COLOR_SCHEME,
+                save: |prefs, value| prefs.color_scheme = value,
+                options: PALETTE_PRESETS
+                    .iter()
+                    .map(|entry| (entry.1.to_string(), entry.0))
+                    .collect(),
+            },
+            setting(
+                "Density",
+                &CURRENT_DENSITY,
+                |prefs, value| prefs.density = value,
+                &["Sparse", "Normal", "Dense"],
+            ),
+            setting(
+                "Noise Strength",
+                &CURRENT_NOISE_STRENGTH,
+                |prefs, value| prefs.noise_strength = value,
+                &["Low", "Medium", "High", "Max"],
+            ),
+            setting(
+                "Line Length",
+                &CURRENT_LINE_LENGTH,
+                |prefs, value| prefs.line_length = value,
+                &["Short", "Medium", "Long", "Extra Long"],
+            ),
+            setting(
+                "Line Width",
+                &CURRENT_LINE_WIDTH,
+                |prefs, value| prefs.line_width = value,
+                &["Thin", "Medium", "Thick"],
+            ),
+            setting(
+                "View Scale",
+                &CURRENT_VIEW_SCALE,
+                |prefs, value| prefs.view_scale = value,
+                &["Compact", "Normal", "Wide"],
+            ),
+            setting(
+                "Brightness",
+                &CURRENT_BRIGHTNESS,
+                |prefs, value| prefs.brightness = value,
+                &["Dim", "Normal", "Bright", "Vivid"],
+            ),
+            MenuSetting {
+                title: "Frame Rate",
+                current: &CURRENT_FPS,
+                save: |prefs, value| prefs.fps = value,
+                options: rates
+                    .into_iter()
+                    .map(|fps| (format!("{fps} FPS"), fps))
+                    .collect(),
+            },
+        ]
+    })
+}
+
+// An item tag holds the setting index and the value. Index 0 is reserved for other
+// items, because separators have tag 0.
+#[cfg(target_os = "macos")]
+const TAG_STRIDE: i64 = 1000;
+#[cfg(target_os = "macos")]
+const LOGIN_TAG: i64 = 1;
+#[cfg(target_os = "macos")]
+fn setting_tag(index: usize, value: u32) -> i64 {
+    (index as i64 + 1) * TAG_STRIDE + value as i64
+}
+#[cfg(target_os = "macos")]
+fn setting_from_tag(tag: i64) -> Option<(&'static MenuSetting, u32)> {
+    let index = usize::try_from(tag / TAG_STRIDE).ok()?.checked_sub(1)?;
+    let value = u32::try_from(tag % TAG_STRIDE).ok()?;
+    Some((menu_settings().get(index)?, value))
+}
+
+#[cfg(target_os = "macos")]
+fn choose_custom_image() {
+    // Decode on a separate thread to keep the menu and the animation responsive.
+    std::thread::spawn(|| {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
+            .set_title("Choose an image for color theme")
+            .pick_file()
+        else {
+            return;
+        };
+        match extract_colors_from_image(&path) {
+            Ok(wheel) => {
+                *custom_color_wheel()
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(wheel);
+                update_preferences(|prefs| {
+                    prefs.color_scheme = CUSTOM_COLOR_SCHEME;
+                    prefs.custom_color_wheel = Some(wheel);
+                    prefs.custom_image_path = Some(path.to_string_lossy().to_string());
+                });
+                CURRENT_COLOR_SCHEME.store(CUSTOM_COLOR_SCHEME, Ordering::SeqCst);
+                SETTINGS_CHANGED.store(true, Ordering::SeqCst);
+                wake();
+                log::info!("Custom color theme extracted from: {path:?}");
+            }
+            Err(err) => log::error!("Failed to extract colors: {err}"),
+        }
+    });
+}
+
 /// Setup macOS menu bar item for wallpaper control
 #[cfg(target_os = "macos")]
 pub(crate) fn setup_menu_bar() {
     use cocoa::appkit::{NSMenu, NSMenuItem, NSStatusBar};
-    use cocoa::base::{id, nil, selector, NO, YES};
+    use cocoa::base::{id, nil, NO};
     use cocoa::foundation::{NSAutoreleasePool, NSString};
     use objc::declare::ClassDecl;
-    use objc::runtime::{Object, Sel, BOOL};
+    use objc::runtime::{Object, Sel};
     use objc::{class, msg_send, sel, sel_impl};
 
-    // Action handlers
-    extern "C" fn quit_action(_this: &Object, _cmd: Sel, _sender: id) {
+    extern "C" fn quit(_: &Object, _: Sel, _: id) {
         log::info!("Quit requested from menu bar");
         SHOULD_QUIT.store(true, Ordering::SeqCst);
         wake();
     }
-
-    extern "C" fn toggle_login_action(_this: &Object, _cmd: Sel, sender: id) {
-        // Toggle the login setting
-        let was_enabled = is_launch_at_login_enabled();
-        if was_enabled {
+    extern "C" fn toggle_login(_: &Object, _: Sel, _: id) {
+        if is_launch_at_login_enabled() {
             disable_launch_at_login();
         } else {
             enable_launch_at_login();
         }
-        // Update the menu item checkmark
-        unsafe {
-            let new_state: i64 = if was_enabled { 0 } else { 1 }; // NSOffState = 0, NSOnState = 1
-            let _: () = msg_send![sender, setState: new_state];
-        }
     }
-
-    extern "C" fn set_color_preset(_this: &Object, _cmd: Sel, sender: id) {
-        let scheme: i64 = unsafe { msg_send![sender, tag] };
-        set_color_scheme(scheme as u32, sender);
+    extern "C" fn custom_image(_: &Object, _: Sel, _: id) {
+        choose_custom_image();
     }
-
-    extern "C" fn set_color_custom_image(_this: &Object, _cmd: Sel, _sender: id) {
-        log::info!("set_color_custom_image action triggered");
-        // Open file dialog on a separate thread to avoid blocking the menu
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp"])
-                .set_title("Choose an image for color theme");
-            if let Some(path) = dialog.pick_file() {
-                match extract_colors_from_image(&path) {
-                    Ok(wheel) => {
-                        // Store in global mutex
-                        if let Ok(mut guard) = custom_color_wheel().lock() {
-                            *guard = Some(wheel);
-                        }
-                        // Save to preferences
-                        update_preferences(|prefs| {
-                            prefs.color_scheme = 4;
-                            prefs.custom_color_wheel = Some(wheel);
-                            prefs.custom_image_path = Some(path.to_string_lossy().to_string());
-                        });
-                        CURRENT_COLOR_SCHEME.store(4, Ordering::SeqCst);
-                        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-                        wake();
-                        log::info!("Custom color theme extracted from: {:?}", path);
-                    }
-                    Err(e) => {
-                        log::error!("Failed to extract colors: {}", e);
-                    }
-                }
-            } else {
-                log::info!("Custom image file dialog cancelled");
-            }
-        });
-    }
-
-    fn set_color_scheme(scheme: u32, sender: id) {
-        log::info!("Setting color scheme to: {}", scheme);
-        CURRENT_COLOR_SCHEME.store(scheme, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        // Save preference
-        update_preferences(|prefs| {
-            prefs.color_scheme = scheme;
-        });
-        // Update checkmarks - get parent menu and update all items
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == scheme as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    extern "C" fn set_density_sparse(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_density_sparse action triggered");
-        set_density(0, sender);
-    }
-
-    extern "C" fn set_density_normal(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_density_normal action triggered");
-        set_density(1, sender);
-    }
-
-    extern "C" fn set_density_dense(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_density_dense action triggered");
-        set_density(2, sender);
-    }
-
-    fn set_density(density: u32, sender: id) {
-        log::info!("Density changed to: {}", density);
-        CURRENT_DENSITY.store(density, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        // Save preference
-        update_preferences(|prefs| {
-            prefs.density = density;
-        });
-        // Update checkmarks
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == density as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    extern "C" fn set_noise_low(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_noise_low action triggered");
-        set_noise_strength(0, sender);
-    }
-
-    extern "C" fn set_noise_medium(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_noise_medium action triggered");
-        set_noise_strength(1, sender);
-    }
-
-    extern "C" fn set_noise_high(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_noise_high action triggered");
-        set_noise_strength(2, sender);
-    }
-
-    extern "C" fn set_noise_max(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_noise_max action triggered");
-        set_noise_strength(3, sender);
-    }
-
-    fn set_noise_strength(strength: u32, sender: id) {
-        log::info!("Noise strength changed to: {}", strength);
-        CURRENT_NOISE_STRENGTH.store(strength, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        // Save preference
-        update_preferences(|prefs| {
-            prefs.noise_strength = strength;
-        });
-        // Update checkmarks
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == strength as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    // ===== Line Length Handlers =====
-    extern "C" fn set_line_short(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_line_short action triggered");
-        set_line_length(0, sender);
-    }
-
-    extern "C" fn set_line_medium(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_line_medium action triggered");
-        set_line_length(1, sender);
-    }
-
-    extern "C" fn set_line_long(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_line_long action triggered");
-        set_line_length(2, sender);
-    }
-
-    extern "C" fn set_line_extra_long(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_line_extra_long action triggered");
-        set_line_length(3, sender);
-    }
-
-    fn set_line_length(length: u32, sender: id) {
-        log::info!("Line length changed to: {}", length);
-        CURRENT_LINE_LENGTH.store(length, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        update_preferences(|prefs| {
-            prefs.line_length = length;
-        });
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == length as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    // ===== Line Width Handlers =====
-    extern "C" fn set_width_thin(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_width_thin action triggered");
-        set_line_width(0, sender);
-    }
-
-    extern "C" fn set_width_medium(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_width_medium action triggered");
-        set_line_width(1, sender);
-    }
-
-    extern "C" fn set_width_thick(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_width_thick action triggered");
-        set_line_width(2, sender);
-    }
-
-    fn set_line_width(width: u32, sender: id) {
-        log::info!("Line width changed to: {}", width);
-        CURRENT_LINE_WIDTH.store(width, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        update_preferences(|prefs| {
-            prefs.line_width = width;
-        });
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == width as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    // ===== View Scale Handlers =====
-    extern "C" fn set_scale_compact(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_scale_compact action triggered");
-        set_view_scale(0, sender);
-    }
-
-    extern "C" fn set_scale_normal(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_scale_normal action triggered");
-        set_view_scale(1, sender);
-    }
-
-    extern "C" fn set_scale_wide(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_scale_wide action triggered");
-        set_view_scale(2, sender);
-    }
-
-    fn set_view_scale(scale: u32, sender: id) {
-        log::info!("View scale changed to: {}", scale);
-        CURRENT_VIEW_SCALE.store(scale, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        update_preferences(|prefs| {
-            prefs.view_scale = scale;
-        });
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == scale as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    // ===== Brightness Handlers =====
-    extern "C" fn set_brightness_dim(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_brightness_dim action triggered");
-        set_brightness(0, sender);
-    }
-
-    extern "C" fn set_brightness_normal(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_brightness_normal action triggered");
-        set_brightness(1, sender);
-    }
-
-    extern "C" fn set_brightness_bright(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_brightness_bright action triggered");
-        set_brightness(2, sender);
-    }
-
-    extern "C" fn set_brightness_vivid(_this: &Object, _cmd: Sel, sender: id) {
-        log::info!("set_brightness_vivid action triggered");
-        set_brightness(3, sender);
-    }
-
-    fn set_brightness(brightness: u32, sender: id) {
-        log::info!("Brightness changed to: {}", brightness);
-        CURRENT_BRIGHTNESS.store(brightness, Ordering::SeqCst);
-        SETTINGS_CHANGED.store(true, Ordering::SeqCst);
-        wake();
-        update_preferences(|prefs| {
-            prefs.brightness = brightness;
-        });
-        unsafe {
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let state: i64 = if tag == brightness as i64 { 1 } else { 0 };
-                let _: () = msg_send![item, setState: state];
-            }
-        }
-    }
-
-    fn set_animation_option(sender: id, speed: bool) {
-        unsafe {
-            let value: i64 = msg_send![sender, tag];
-            if speed {
-                CURRENT_ANIMATION_SPEED.store(value as u32, Ordering::SeqCst);
-                update_preferences(|prefs| prefs.animation_speed = value as u32);
-            } else {
-                CURRENT_ANIMATION.store(value as u32, Ordering::SeqCst);
-                update_preferences(|prefs| prefs.animation = value as u32);
-            }
+    extern "C" fn select(_: &Object, _: Sel, sender: id) {
+        let tag: i64 = unsafe { msg_send![sender, tag] };
+        if let Some((setting, value)) = setting_from_tag(tag) {
+            log::info!("{} changed to {value}", setting.title);
+            setting.current.store(value, Ordering::SeqCst);
             SETTINGS_CHANGED.store(true, Ordering::SeqCst);
             wake();
-            let menu: id = msg_send![sender, menu];
-            let count: i64 = msg_send![menu, numberOfItems];
-            for i in 0..count {
-                let item: id = msg_send![menu, itemAtIndex: i];
-                let tag: i64 = msg_send![item, tag];
-                let _: () = msg_send![item, setState: if tag == value { 1i64 } else { 0i64 }];
-            }
+            update_preferences(|prefs| (setting.save)(prefs, value));
         }
     }
-    extern "C" fn set_animation(_this: &Object, _cmd: Sel, sender: id) {
-        set_animation_option(sender, false);
-    }
-    extern "C" fn set_animation_speed(_this: &Object, _cmd: Sel, sender: id) {
-        set_animation_option(sender, true);
-    }
-
-    extern "C" fn set_fps(_this: &Object, _cmd: Sel, sender: id) {
+    // Each menu reads the committed state when it opens, so handlers do not
+    // update check marks. This includes asynchronous custom image selection.
+    extern "C" fn menu_will_open(_: &Object, _: Sel, menu: id) {
         unsafe {
-            let fps: i64 = msg_send![sender, tag];
-            CURRENT_FPS.store(fps as u32, Ordering::SeqCst);
-            update_preferences(|prefs| prefs.fps = fps as u32);
-            wake();
-            let menu: id = msg_send![sender, menu];
             let count: i64 = msg_send![menu, numberOfItems];
             for index in 0..count {
                 let item: id = msg_send![menu, itemAtIndex: index];
                 let tag: i64 = msg_send![item, tag];
-                let _: () = msg_send![item, setState: if tag == fps { 1i64 } else { 0i64 }];
+                let checked = match setting_from_tag(tag) {
+                    Some((setting, value)) => setting.current.load(Ordering::SeqCst) == value,
+                    None => tag == LOGIN_TAG && is_launch_at_login_enabled(),
+                };
+                let _: () = msg_send![item, setState: checked as i64];
             }
         }
     }
 
-    // Delegate method to update menu when opened
-    extern "C" fn menu_will_open(_this: &Object, _cmd: Sel, menu: id) {
-        // Reflect committed state, including asynchronous custom image selection.
-        unsafe {
-            let custom: id = msg_send![menu, itemWithTag: 4i64];
-            let count: i64 = msg_send![menu, numberOfItems];
-            let is_color_menu = custom != nil && {
-                let action: Sel = msg_send![custom, action];
-                action == sel!(setColorCustomImage:)
-            };
-            if is_color_menu {
-                for index in 0..count {
-                    let item: id = msg_send![menu, itemAtIndex: index];
-                    let tag: i64 = msg_send![item, tag];
-                    let state = if tag == CURRENT_COLOR_SCHEME.load(Ordering::SeqCst) as i64 {
-                        1i64
-                    } else {
-                        0i64
-                    };
-                    let _: () = msg_send![item, setState: state];
-                }
-            }
-            let login_item: id = msg_send![menu, itemWithTag: 100i64];
-            if login_item != nil {
-                let state: i64 = if is_launch_at_login_enabled() { 1 } else { 0 };
-                let _: () = msg_send![login_item, setState: state];
-            }
-        }
+    unsafe fn string(text: &str) -> id {
+        NSString::alloc(nil).init_str(text).autorelease()
+    }
+    unsafe fn new_menu(handler: id) -> id {
+        let menu = NSMenu::new(nil).autorelease();
+        let _: () = msg_send![menu, setDelegate: handler];
+        let _: () = msg_send![menu, setAutoenablesItems: NO];
+        menu
+    }
+    unsafe fn add_item(menu: id, handler: id, title: &str, action: Sel, key: &str, tag: i64) {
+        let item = NSMenuItem::alloc(nil)
+            .initWithTitle_action_keyEquivalent_(string(title), action, string(key))
+            .autorelease();
+        let _: () = msg_send![item, setTarget: handler];
+        let _: () = msg_send![item, setTag: tag];
+        menu.addItem_(item);
     }
 
     unsafe {
@@ -649,595 +468,105 @@ pub(crate) fn setup_menu_bar() {
         let app: id = msg_send![class!(NSApplication), sharedApplication];
         let _: () = msg_send![app, setActivationPolicy: 1i64]; // NSApplicationActivationPolicyAccessory
 
-        // Load saved preferences
-        let prefs = load_preferences();
-        // If custom image scheme is selected but no cached wheel, fall back to Original
-        CURRENT_DENSITY.store(prefs.density, Ordering::SeqCst);
-        CURRENT_NOISE_STRENGTH.store(prefs.noise_strength, Ordering::SeqCst);
-        CURRENT_LINE_LENGTH.store(prefs.line_length, Ordering::SeqCst);
-        CURRENT_LINE_WIDTH.store(prefs.line_width, Ordering::SeqCst);
-        CURRENT_VIEW_SCALE.store(prefs.view_scale, Ordering::SeqCst);
-        CURRENT_BRIGHTNESS.store(prefs.brightness, Ordering::SeqCst);
-
-        // Load cached custom color wheel if available
-        if prefs.color_scheme == 4 {
-            if let Some(wheel) = prefs.custom_color_wheel {
-                if let Ok(mut guard) = custom_color_wheel().lock() {
-                    *guard = Some(wheel);
-                }
-                log::info!("Loaded cached custom color wheel from preferences");
-            }
-        }
-
-        // Register our action handler class (also as menu delegate)
-        // Use a unique class name to avoid conflicts if app restarts
-        let class_name = "DriftMenuHandler";
-        let handler: id;
-
-        // Check if class already exists
-        if let Some(existing_class) = objc::runtime::Class::get(class_name) {
-            // Class exists, create instance from it
-            handler = msg_send![existing_class, new];
-            log::info!("Using existing menu handler class");
-        } else {
-            // Create new class
-            let superclass = class!(NSObject);
-            let mut decl = ClassDecl::new(class_name, superclass).unwrap();
-            decl.add_method(
-                sel!(setAnimation:),
-                set_animation as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setAnimationSpeed:),
-                set_animation_speed as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(sel!(setFps:), set_fps as extern "C" fn(&Object, Sel, id));
-            decl.add_method(
-                sel!(quitAction:),
-                quit_action as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(toggleLoginAction:),
-                toggle_login_action as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setColorPreset:),
-                set_color_preset as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setColorCustomImage:),
-                set_color_custom_image as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setDensitySparse:),
-                set_density_sparse as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setDensityNormal:),
-                set_density_normal as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setDensityDense:),
-                set_density_dense as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setNoiseLow:),
-                set_noise_low as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setNoiseMedium:),
-                set_noise_medium as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setNoiseHigh:),
-                set_noise_high as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setNoiseMax:),
-                set_noise_max as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setLineShort:),
-                set_line_short as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setLineMedium:),
-                set_line_medium as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setLineLong:),
-                set_line_long as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setLineExtraLong:),
-                set_line_extra_long as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setWidthThin:),
-                set_width_thin as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setWidthMedium:),
-                set_width_medium as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setWidthThick:),
-                set_width_thick as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setScaleCompact:),
-                set_scale_compact as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setScaleNormal:),
-                set_scale_normal as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setScaleWide:),
-                set_scale_wide as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setBrightnessDim:),
-                set_brightness_dim as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setBrightnessNormal:),
-                set_brightness_normal as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setBrightnessBright:),
-                set_brightness_bright as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(setBrightnessVivid:),
-                set_brightness_vivid as extern "C" fn(&Object, Sel, id),
-            );
-            decl.add_method(
-                sel!(menuWillOpen:),
-                menu_will_open as extern "C" fn(&Object, Sel, id),
-            );
-            let handler_class = decl.register();
-            handler = msg_send![handler_class, new];
-            log::info!("Registered new menu handler class");
-        }
-
-        // Create the status bar item with fixed width
-        let status_bar: id = NSStatusBar::systemStatusBar(nil);
-        let status_item: id = status_bar.statusItemWithLength_(50.0); // Fixed width
-
-        // Retain immediately to prevent deallocation
-        let _: () = msg_send![status_item, retain];
-
-        // Set the title on the status item button
-        let button: id = msg_send![status_item, button];
-        if button != nil {
-            let title = NSString::alloc(nil).init_str("Drift");
-            let _: () = msg_send![button, setTitle: title];
-            log::info!("Status bar button title set to 'Drift'");
-        }
-
-        // Create the main menu
-        let menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![menu, setDelegate: handler];
-        let _: () = msg_send![menu, setAutoenablesItems: NO]; // Prevent auto-disabling of items
-
-        for (title, names, action, selected) in [
+        let mut decl = ClassDecl::new("DriftMenuHandler", class!(NSObject)).unwrap();
+        for (selector, action) in [
             (
-                "Animation",
-                flux::settings::Animation::LABELS.as_slice(),
-                sel!(setAnimation:),
-                CURRENT_ANIMATION.load(Ordering::SeqCst),
+                sel!(selectSetting:),
+                select as extern "C" fn(&Object, Sel, id),
             ),
-            (
-                "Animation Speed",
-                SPEED_LABELS.as_slice(),
-                sel!(setAnimationSpeed:),
-                CURRENT_ANIMATION_SPEED.load(Ordering::SeqCst),
-            ),
+            (sel!(chooseCustomImage:), custom_image),
+            (sel!(toggleLogin:), toggle_login),
+            (sel!(quitApp:), quit),
+            (sel!(menuWillOpen:), menu_will_open),
         ] {
-            let root = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-                NSString::alloc(nil).init_str(title),
-                selector(""),
-                NSString::alloc(nil).init_str(""),
-            );
-            let submenu = NSMenu::new(nil).autorelease();
-            let _: () = msg_send![submenu, setAutoenablesItems: NO];
-            for (i, name) in names.iter().enumerate() {
-                let item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-                    NSString::alloc(nil).init_str(name),
-                    action,
-                    NSString::alloc(nil).init_str(""),
-                );
-                let _: () = msg_send![item, setTarget: handler];
-                let _: () = msg_send![item, setTag: i as i64];
-                let _: () =
-                    msg_send![item, setState: if i as u32 == selected { 1i64 } else { 0i64 }];
-                submenu.addItem_(item);
+            decl.add_method(selector, action);
+        }
+        // Targets and delegates are weak. This +1 reference keeps the handler alive.
+        let handler: id = msg_send![decl.register(), new];
+
+        let menu = new_menu(handler);
+        for (index, setting) in menu_settings().iter().enumerate() {
+            let submenu = new_menu(handler);
+            for (label, value) in &setting.options {
+                let tag = setting_tag(index, *value);
+                add_item(submenu, handler, label, sel!(selectSetting:), "", tag);
             }
+            if std::ptr::eq(setting.current, &CURRENT_COLOR_SCHEME) {
+                submenu.addItem_(NSMenuItem::separatorItem(nil));
+                let tag = setting_tag(index, CUSTOM_COLOR_SCHEME);
+                add_item(
+                    submenu,
+                    handler,
+                    "Custom Image...",
+                    sel!(chooseCustomImage:),
+                    "",
+                    tag,
+                );
+            }
+            let root = NSMenuItem::new(nil).autorelease();
+            let _: () = msg_send![root, setTitle: string(setting.title)];
             let _: () = msg_send![root, setSubmenu: submenu];
             menu.addItem_(root);
         }
-
-        // ===== Color Scheme Submenu =====
-        let color_title = NSString::alloc(nil).init_str("Color Scheme");
-        let color_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            color_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
+        menu.addItem_(NSMenuItem::separatorItem(nil));
+        add_item(
+            menu,
+            handler,
+            "Launch at Login",
+            sel!(toggleLogin:),
+            "",
+            LOGIN_TAG,
         );
+        menu.addItem_(NSMenuItem::separatorItem(nil));
+        add_item(menu, handler, "Quit DriftPaper", sel!(quitApp:), "q", 0);
 
-        let color_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![color_menu, setDelegate: handler];
-        let _: () = msg_send![color_menu, setAutoenablesItems: NO]; // Prevent auto-disabling
-        for &(scheme, name, _, _) in &PALETTE_PRESETS {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:sel!(setColorPreset:) keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: scheme as i64];
-            let _: () = msg_send![item, setEnabled: YES]; // Ensure item is enabled
-                                                          // Set initial checkmark based on saved preference
-            if scheme == CURRENT_COLOR_SCHEME.load(Ordering::SeqCst) {
-                let _: () = msg_send![item, setState: 1i64]; // NSOnState
-            }
-
-            // Debug: verify item configuration
-            let is_enabled: BOOL = msg_send![item, isEnabled];
-            let target: id = msg_send![item, target];
-            let item_action: Sel = msg_send![item, action];
-            log::info!(
-                "Color item '{}': enabled={}, has_target={}, action={:?}",
-                name,
-                is_enabled != NO,
-                target != nil,
-                item_action
-            );
-
-            color_menu.addItem_(item);
-        }
-
-        // Separator before custom image option
-        let color_sep: id = msg_send![class!(NSMenuItem), separatorItem];
-        let _: () = msg_send![color_sep, setTag: -1i64];
-        color_menu.addItem_(color_sep);
-
-        // "Custom Image..." menu item
-        let custom_title = NSString::alloc(nil).init_str("Custom Image...");
-        let custom_item: id = msg_send![class!(NSMenuItem), alloc];
-        let custom_item: id = msg_send![custom_item, initWithTitle:custom_title action:sel!(setColorCustomImage:) keyEquivalent:NSString::alloc(nil).init_str("")];
-        let _: () = msg_send![custom_item, setTarget: handler];
-        let _: () = msg_send![custom_item, setTag: 4i64];
-        let _: () = msg_send![custom_item, setEnabled: YES];
-        if CURRENT_COLOR_SCHEME.load(Ordering::SeqCst) == 4 {
-            let _: () = msg_send![custom_item, setState: 1i64]; // NSOnState
-        }
-        color_menu.addItem_(custom_item);
-
-        let _: () = msg_send![color_item, setSubmenu: color_menu];
-        menu.addItem_(color_item);
-
-        // ===== Density Submenu =====
-        let density_title = NSString::alloc(nil).init_str("Density");
-        let density_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            density_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let density_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![density_menu, setAutoenablesItems: NO]; // Prevent auto-disabling
-        let density_names = ["Sparse", "Normal", "Dense"];
-        let density_selectors = [
-            sel!(setDensitySparse:),
-            sel!(setDensityNormal:),
-            sel!(setDensityDense:),
-        ];
-
-        for (i, (name, action)) in density_names
-            .iter()
-            .zip(density_selectors.iter())
-            .enumerate()
-        {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES]; // Ensure item is enabled
-                                                          // Set initial checkmark based on saved preference
-            if i as u32 == prefs.density {
-                let _: () = msg_send![item, setState: 1i64]; // NSOnState
-            }
-            density_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![density_item, setSubmenu: density_menu];
-        menu.addItem_(density_item);
-
-        // ===== Noise Strength Submenu =====
-        let noise_title = NSString::alloc(nil).init_str("Noise Strength");
-        let noise_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            noise_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let noise_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![noise_menu, setAutoenablesItems: NO]; // Prevent auto-disabling
-        let noise_names = ["Low", "Medium", "High", "Max"];
-        let noise_selectors = [
-            sel!(setNoiseLow:),
-            sel!(setNoiseMedium:),
-            sel!(setNoiseHigh:),
-            sel!(setNoiseMax:),
-        ];
-
-        for (i, (name, action)) in noise_names.iter().zip(noise_selectors.iter()).enumerate() {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES]; // Ensure item is enabled
-                                                          // Set initial checkmark based on saved preference
-            if i as u32 == prefs.noise_strength {
-                let _: () = msg_send![item, setState: 1i64]; // NSOnState
-            }
-            noise_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![noise_item, setSubmenu: noise_menu];
-        menu.addItem_(noise_item);
-
-        // ===== Line Length Submenu =====
-        let line_length_title = NSString::alloc(nil).init_str("Line Length");
-        let line_length_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            line_length_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let line_length_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![line_length_menu, setAutoenablesItems: NO];
-        let line_length_names = ["Short", "Medium", "Long", "Extra Long"];
-        let line_length_selectors = [
-            sel!(setLineShort:),
-            sel!(setLineMedium:),
-            sel!(setLineLong:),
-            sel!(setLineExtraLong:),
-        ];
-
-        for (i, (name, action)) in line_length_names
-            .iter()
-            .zip(line_length_selectors.iter())
-            .enumerate()
-        {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES];
-            if i as u32 == prefs.line_length {
-                let _: () = msg_send![item, setState: 1i64];
-            }
-            line_length_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![line_length_item, setSubmenu: line_length_menu];
-        menu.addItem_(line_length_item);
-
-        // ===== Line Width Submenu =====
-        let line_width_title = NSString::alloc(nil).init_str("Line Width");
-        let line_width_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            line_width_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let line_width_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![line_width_menu, setAutoenablesItems: NO];
-        let line_width_names = ["Thin", "Medium", "Thick"];
-        let line_width_selectors = [
-            sel!(setWidthThin:),
-            sel!(setWidthMedium:),
-            sel!(setWidthThick:),
-        ];
-
-        for (i, (name, action)) in line_width_names
-            .iter()
-            .zip(line_width_selectors.iter())
-            .enumerate()
-        {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES];
-            if i as u32 == prefs.line_width {
-                let _: () = msg_send![item, setState: 1i64];
-            }
-            line_width_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![line_width_item, setSubmenu: line_width_menu];
-        menu.addItem_(line_width_item);
-
-        // ===== View Scale Submenu =====
-        let view_scale_title = NSString::alloc(nil).init_str("View Scale");
-        let view_scale_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            view_scale_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let view_scale_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![view_scale_menu, setAutoenablesItems: NO];
-        let view_scale_names = ["Compact", "Normal", "Wide"];
-        let view_scale_selectors = [
-            sel!(setScaleCompact:),
-            sel!(setScaleNormal:),
-            sel!(setScaleWide:),
-        ];
-
-        for (i, (name, action)) in view_scale_names
-            .iter()
-            .zip(view_scale_selectors.iter())
-            .enumerate()
-        {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES];
-            if i as u32 == prefs.view_scale {
-                let _: () = msg_send![item, setState: 1i64];
-            }
-            view_scale_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![view_scale_item, setSubmenu: view_scale_menu];
-        menu.addItem_(view_scale_item);
-
-        // ===== Brightness Submenu =====
-        let brightness_title = NSString::alloc(nil).init_str("Brightness");
-        let brightness_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            brightness_title,
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-
-        let brightness_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![brightness_menu, setAutoenablesItems: NO];
-
-        let brightness_names = ["Dim", "Normal", "Bright", "Vivid"];
-        let brightness_selectors = [
-            sel!(setBrightnessDim:),
-            sel!(setBrightnessNormal:),
-            sel!(setBrightnessBright:),
-            sel!(setBrightnessVivid:),
-        ];
-
-        for (i, (name, action)) in brightness_names
-            .iter()
-            .zip(brightness_selectors.iter())
-            .enumerate()
-        {
-            let item_title = NSString::alloc(nil).init_str(name);
-            let item: id = msg_send![class!(NSMenuItem), alloc];
-            let item: id = msg_send![item, initWithTitle:item_title action:*action keyEquivalent:NSString::alloc(nil).init_str("")];
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: i as i64];
-            let _: () = msg_send![item, setEnabled: YES];
-            if i as u32 == prefs.brightness {
-                let _: () = msg_send![item, setState: 1i64];
-            }
-            brightness_menu.addItem_(item);
-        }
-
-        let _: () = msg_send![brightness_item, setSubmenu: brightness_menu];
-        menu.addItem_(brightness_item);
-
-        // ===== Frame Rate =====
-        let fps_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            NSString::alloc(nil).init_str("Frame Rate"),
-            selector(""),
-            NSString::alloc(nil).init_str(""),
-        );
-        let fps_menu = NSMenu::new(nil).autorelease();
-        let _: () = msg_send![fps_menu, setAutoenablesItems: NO];
-        let mut rates = vec![15u32, 30, 60];
-        let current_fps = CURRENT_FPS.load(Ordering::SeqCst);
-        if !rates.contains(&current_fps) {
-            rates.push(current_fps);
-            rates.sort();
-        }
-        for fps in rates {
-            let item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-                NSString::alloc(nil).init_str(&format!("{fps} FPS")),
-                sel!(setFps:),
-                NSString::alloc(nil).init_str(""),
-            );
-            let _: () = msg_send![item, setTarget: handler];
-            let _: () = msg_send![item, setTag: fps as i64];
-            let _: () = msg_send![item, setState: if fps == current_fps { 1i64 } else { 0i64 }];
-            fps_menu.addItem_(item);
-        }
-        let _: () = msg_send![fps_item, setSubmenu: fps_menu];
-        menu.addItem_(fps_item);
-
-        // ===== Separator =====
-        let separator1: id = msg_send![class!(NSMenuItem), separatorItem];
-        menu.addItem_(separator1);
-
-        // ===== Launch at Login =====
-        let login_title = NSString::alloc(nil).init_str("Launch at Login");
-        let login_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            login_title,
-            selector("toggleLoginAction:"),
-            NSString::alloc(nil).init_str(""),
-        );
-        let _: () = msg_send![login_item, setTarget: handler];
-        let _: () = msg_send![login_item, setTag: 100i64]; // Tag for identifying in delegate
-                                                           // Set initial state
-        if is_launch_at_login_enabled() {
-            let _: () = msg_send![login_item, setState: 1i64]; // NSOnState
-        }
-        menu.addItem_(login_item);
-
-        // ===== Separator =====
-        let separator2: id = msg_send![class!(NSMenuItem), separatorItem];
-        menu.addItem_(separator2);
-
-        // ===== Quit =====
-        let quit_title = NSString::alloc(nil).init_str("Quit DriftPaper");
-        let quit_item = NSMenuItem::alloc(nil).initWithTitle_action_keyEquivalent_(
-            quit_title,
-            selector("quitAction:"),
-            NSString::alloc(nil).init_str("q"),
-        );
-        let _: () = msg_send![quit_item, setTarget: handler];
-        menu.addItem_(quit_item);
-
-        // Attach menu to status item
-        let _: () = msg_send![status_item, setMenu: menu];
-
-        // Explicitly set visible and ensure button is enabled
-        let _: () = msg_send![status_item, setVisible: YES];
-        if button != nil {
-            let _: () = msg_send![button, setEnabled: YES];
-            // Force button to display
-            let _: () = msg_send![button, setNeedsDisplay: YES];
-        }
-
-        // Retain the status item, handler, and menus to prevent deallocation
+        // The status bar does not own its items. Retain this one for the process lifetime.
+        let status_item: id = NSStatusBar::systemStatusBar(nil).statusItemWithLength_(50.0);
         let _: () = msg_send![status_item, retain];
-        let _: () = msg_send![handler, retain];
-        let _: () = msg_send![menu, retain];
-        let _: () = msg_send![color_menu, retain];
-        let _: () = msg_send![density_menu, retain];
-        let _: () = msg_send![noise_menu, retain];
-        let _: () = msg_send![line_length_menu, retain];
-        let _: () = msg_send![line_width_menu, retain];
-        let _: () = msg_send![view_scale_menu, retain];
-        let _: () = msg_send![brightness_menu, retain];
+        let button: id = msg_send![status_item, button];
+        let _: () = msg_send![button, setTitle: string("Drift")];
+        let _: () = msg_send![status_item, setMenu: menu];
+        log::info!("Menu bar item created");
+    }
+}
 
-        // Store in static to prevent deallocation
-        static mut STATUS_ITEM: *mut Object = std::ptr::null_mut();
-        STATUS_ITEM = status_item;
-
-        log::info!(
-            "Menu bar item created (launch at login: {}, color: {}, density: {}, noise: {}, line_length: {}, line_width: {}, view_scale: {})",
-            is_launch_at_login_enabled(),
-            prefs.color_scheme,
-            prefs.density,
-            prefs.noise_strength,
-            prefs.line_length,
-            prefs.line_width,
-            prefs.view_scale
-        );
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_tags_identify_every_setting_value() {
+        for (index, setting) in menu_settings().iter().enumerate() {
+            for (_, value) in &setting.options {
+                let (found, decoded) = setting_from_tag(setting_tag(index, *value)).unwrap();
+                assert_eq!((found.title, decoded), (setting.title, *value));
+            }
+        }
+        for tag in [-1, 0, LOGIN_TAG, setting_tag(menu_settings().len(), 0)] {
+            assert!(setting_from_tag(tag).is_none());
+        }
+    }
+    #[test]
+    fn menu_saves_each_setting_to_its_own_preference() {
+        for setting in menu_settings() {
+            for (_, value) in &setting.options {
+                let mut prefs = UserPreferences::default();
+                (setting.save)(&mut prefs, *value);
+                let saved = match setting.title {
+                    "Animation" => prefs.animation,
+                    "Animation Speed" => prefs.animation_speed,
+                    "Color Scheme" => prefs.color_scheme,
+                    "Density" => prefs.density,
+                    "Noise Strength" => prefs.noise_strength,
+                    "Line Length" => prefs.line_length,
+                    "Line Width" => prefs.line_width,
+                    "View Scale" => prefs.view_scale,
+                    "Brightness" => prefs.brightness,
+                    "Frame Rate" => prefs.fps,
+                    title => panic!("untested menu setting {title}"),
+                };
+                assert_eq!(saved, *value, "{}", setting.title);
+            }
+        }
     }
 }
 

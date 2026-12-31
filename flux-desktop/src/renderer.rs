@@ -178,7 +178,7 @@ fn current_settings() -> Arc<Settings> {
         brightness_multiplier: brightness_to_multiplier(CURRENT_BRIGHTNESS.load(Ordering::SeqCst)),
         ..Settings::default()
     };
-    if CURRENT_COLOR_SCHEME.load(Ordering::SeqCst) == 4 {
+    if CURRENT_COLOR_SCHEME.load(Ordering::SeqCst) == CUSTOM_COLOR_SCHEME {
         if let Some(wheel) = *custom_color_wheel()
             .lock()
             .unwrap_or_else(|err| err.into_inner())
