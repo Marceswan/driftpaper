@@ -11,6 +11,9 @@ pub(crate) fn density_to_grid_spacing(density: u32) -> u32 {
     }
 }
 
+/// Not in the presets: the colors come from an image that the user selects.
+pub(crate) const CUSTOM_COLOR_SCHEME: u32 = 4;
+
 /// Stable preference ID, menu label, CLI key, and renderer preset. ID 4 remains Custom Image.
 pub(crate) const PALETTE_PRESETS: [(u32, &str, &str, flux::settings::ColorPreset); 9] = {
     use flux::settings::ColorPreset::*;
